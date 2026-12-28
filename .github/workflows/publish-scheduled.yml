@@ -1,0 +1,74 @@
+# Publishes draft releases whose scheduled time has passed.
+#
+# This file is the template. scripts/release-schedule.ps1 copies it into each
+# public release repo (reworld-kr/<App>) as .github/workflows/publish-scheduled.yml
+# when a release is scheduled with `scripts\release-go.bat <app> --at "..."`.
+# Edit it here, not in the release repos -- the next scheduled release
+# overwrites their copy.
+#
+# A scheduled release is a DRAFT whose notes carry the line
+#   <!-- publish-at: 2026-12-28T15:00:00Z -->        (UTC)
+# Drafts are invisible to the in-app updater and to /releases/latest, so
+# nothing reaches users until this workflow flips the draft to published.
+# Drafts without that line are never touched.
+#
+# GitHub starts scheduled runs late under load (minutes, sometimes more) and
+# can skip one, hence the polling: a missed run is picked up by the next.
+name: Publish scheduled release
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-scheduled
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+    steps:
+      - name: Publish due drafts
+        run: |
+          set -euo pipefail
+          now=$(date -u +%s)
+          published=0
+          gh api "repos/$REPO/releases?per_page=30" \
+            --jq '.[] | select(.draft) | [.tag_name, ((.body // "") | capture("publish-at: (?<t>[0-9TZ:-]+)").t)] | @tsv' > drafts.tsv
+          while IFS=$'\t' read -r tag at; do
+            [ -n "$tag" ] || continue
+            if ! due=$(date -u -d "$at" +%s 2>/dev/null); then
+              echo "::warning::$tag has an unreadable publish-at value: $at"
+              continue
+            fi
+            if [ "$due" -gt "$now" ]; then
+              echo "$tag waits until $at"
+              continue
+            fi
+            echo "Publishing $tag (scheduled for $at)"
+            gh release edit "$tag" --repo "$REPO" --draft=false --latest
+            published=1
+          done < drafts.tsv
+          echo "published=$published" >> "$GITHUB_ENV"
+
+      # Same rule as scripts/prune-releases.bat: keep the newest two published
+      # releases (latest + one fallback), never the one flagged latest.
+      - name: Prune old releases
+        if: env.published == '1'
+        run: |
+          gh release list --repo "$REPO" --limit 100 --exclude-drafts \
+            --json tagName,publishedAt,isLatest \
+            --jq 'sort_by(.publishedAt) | reverse | .[2:] | map(select(.isLatest | not)) | .[].tagName' |
+          while read -r tag; do
+            [ -n "$tag" ] || continue
+            echo "Deleting old release $tag"
+            gh release delete "$tag" --repo "$REPO" --yes --cleanup-tag || echo "::warning::could not delete $tag"
+          done
